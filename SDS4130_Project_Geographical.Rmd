@@ -1,0 +1,234 @@
+---
+title: Exploration of County Level Voting Behavioral in Election 2020
+---
+
+## 0. Data Preparation
+```{r Package_Import, include=FALSE}
+library(GWmodel)
+library(sf)
+library(sp)
+library(tidyverse)
+library(sf)
+library(tigris)
+library(GWmodel)
+library(sp)
+options(tigris_use_cache = TRUE)
+```
+
+```{r Load_Dataset, warning=FALSE}
+ElectionDf <- read_csv("~/Desktop/Geographical/US_Election_dataset_v1.csv", show_col_types = FALSE)
+
+#Cleaning
+ElectionClean <- ElectionDf %>%
+  rename(
+    rep_vote = `2020 Republican vote %`, dem_vote = `2020 Democrat vote %`,
+    other_vote = `2020 other vote %`, income = `Median income (dollars)`,
+    bachelors = `Bachelors Degree`, gini = `Gini Index`,
+    population = `Total Population`, density = `Density per square km`,
+    white_pct = `NH-White percentage`, black_pct = `NH-Black percentage`,
+    hispanic_pct = `Hispanic or Latino percentage`, 
+    management_pct = `Percentage engaged in Management, business, science, and arts occupations`,
+    service_pct = `Percentage engaged in Service Occupations`,
+    construction_pct = `Percentage engaged in Resources and Construction`,
+    transportation_pct = `Percentage engaged in Transportation`) %>%
+  mutate(income = parse_number(as.character(income)), bachelors = parse_number(as.character(bachelors)))
+```
+
+## 1. Initial Data Analysis
+
+#### 1.1 Descriptive statistics Table
+```{r Descriptive_Statistics}
+ElectionClean %>%
+  summarise(across(c(rep_vote, dem_vote, income, bachelors, gini, population, density, white_pct, black_pct, hispanic_pct,
+      management_pct, service_pct, construction_pct, transportation_pct),
+    list(Mean = ~mean(.x, na.rm = TRUE), SD = ~sd(.x, na.rm = TRUE), Min = ~min(.x, na.rm = TRUE),
+      Median = ~median(.x, na.rm = TRUE), Max = ~max(.x, na.rm = TRUE)))) %>%
+  pivot_longer(everything(), names_to = c("Variable", ".value"), names_pattern = "^(.*)_(Mean|SD|Min|Median|Max)$")
+```
+
+#### 1.2 Descriptive statistics Histogram
+```{r Descriptive_histogram, warning=FALSE}
+ElectionClean %>%
+  select(rep_vote, income, bachelors, gini, white_pct, density,
+         management_pct, service_pct, construction_pct, transportation_pct) %>%
+  pivot_longer(cols = everything(), names_to = "Variable", values_to = "Value") %>%
+  ggplot(aes(x = Value)) +
+  geom_histogram(bins = 35, fill = "steelblue", color = "white") +
+  facet_wrap(~Variable, scales = "free", ncol = 3) +
+  theme_minimal() +
+  labs(title = "Distribution of County-Level Variables", x = "Value", y = "Number of Counties")
+```
+
+**Interpretation**
+
+- This table demonstrates what does the average county look like? Namely, on average, Republicans received 64.79% of votes Democrats received 33.41% of the votes within a county, when each county is weighted equally.
+- There are substantial economic differences between counties. The higher mean relative to the median suggests that some especially affluent counties raise the overall average.
+- County populations are extremely right-skewed. Most counties are relatively small, while a limited number of highly populated counties substantially increase the average.
+- Moreover, Population and population density exhibit particularly strong right-skewness, while education and household income also vary considerably. This suggests that the average county may not adequately represent the diversity of socioeconomic conditions across the United States.
+- This descriptive statistics establish substantial county-level heterogeneity in political, demographic, and socioeconomic characteristics. They provide a rationale for examining whether the associations between these characteristics and voting outcomes vary geographically, rather than assuming that one national regression coefficient adequately represents every county.
+
+
+
+#### 1.3 Exploratory Correlations
+
+##### 1.3.1 Education & Voting 
+```{r Education_Voting}
+ggplot(ElectionClean,aes(x = bachelors, y = rep_vote)) +
+  geom_point(alpha = 0.3, color = "steelblue") +
+  geom_smooth(method = "lm", se = TRUE, color = "red") +
+  theme_minimal() +
+  labs(title = "Education and Republican Voting in 2020", x = "Bachelor's Degree (%)", y = "Republican Vote (%)")
+```
+
+
+##### 1.3.2 Socioeconomic & Voting 
+```{r Socioeconomic_Voting}
+ElectionClean %>%
+  select(rep_vote, income, gini, white_pct) %>%
+  pivot_longer(cols = -rep_vote, names_to = "Predictor", values_to = "Value") %>%
+  ggplot(aes(x = Value, y = rep_vote)) +
+  geom_point(alpha = 0.2, color = "steelblue") +
+  geom_smooth(method = "lm", se = FALSE, color = "red") +
+  facet_wrap(~Predictor, scales = "free_x", ncol = 3) +
+  theme_minimal() +
+  labs(title = "Socioeconomic Characteristics and Republican Voting",
+    x = "Predictor Value", y = "2020 Republican Vote (%)")
+```
+
+
+#### 1.3.3 Occupational Structure & Voting
+```{r Occupational_Structure_Voting}
+ElectionClean %>%
+  select(rep_vote, management_pct, service_pct, construction_pct, transportation_pct) %>%
+  pivot_longer(cols = -rep_vote, names_to = "Occupation", values_to = "Percentage") %>%
+  ggplot(aes(x = Percentage, y = rep_vote)) +
+  geom_point(alpha = 0.2, color = "steelblue") +
+  geom_smooth(method = "lm", se = FALSE, color = "red") +
+  facet_wrap(~Occupation, scales = "free_x", ncol = 2) +
+  theme_minimal() +
+  labs(title = "Occupational Composition and Republican Voting in 2020",
+    x = "Percentage in Occupation (%)", y = "2020 Republican Vote (%)")
+```
+
+
+**Interpretation**
+
+- The negative slope of the regression line suggests that areas with higher percentages of bachelor's degree holders generally have lower Republican vote shares. Supported by Gerber et al. (2011) and Jost et al. (2009), who suggests that intellectual curiosity, and tolerance for complexity are associated with liberal ideology.
+- Areas with higher income inequality tend to have lower Republican vote shares. However, most observations are concentrated between Gini coefficients of 0.40 and 0.50, with substantial variation in Republican support. Greater inequality may increase demands for redistribution and economic equality, consistent with economic liberalism. 
+- Higher-income areas generally exhibit lower Republican vote shares. Weeden & Kurzban (2017) emphasize self-interest, including how higher-income individuals may favor conservative economic policies that protect their financial interests, while the negative association does not follow this simple economic self-interest prediction.
+- Areas with higher percentages of White residents tend to have higher Republican vote shares.
+
+
+#### 1.4 Correlation Matrix
+```{r Correlation_Matrix}
+#Numerical Matrix
+cor_data <- ElectionClean %>%
+  select(rep_vote, income, bachelors, gini, white_pct, black_pct, hispanic_pct, density,
+    management_pct, service_pct, construction_pct, transportation_pct)
+cor_matrix <- cor(cor_data, use = "pairwise.complete.obs")
+round(cor_matrix, 2)
+
+#HeatMap
+as.data.frame(as.table(cor_matrix)) %>%
+  ggplot(aes(x = Var1, y = Var2, fill = Freq)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", Freq)), size = 3) +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red",  midpoint = 0, limits = c(-1, 1), name = "Correlation") +
+  coord_equal() +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), axis.title = element_blank()) +
+  labs(title = "Correlation Heatmap of County-Level Variables")
+
+```
+
+**Interpretation**
+
+- The heatmap identifies several relatively strong correlations among your independent variables, where there are strong correlation between bachelor's degree attainment and management occupations (r = 0.79). This is theoretically understandable because management, science, and professional occupations often require higher educational qualifications.
+- Education, income, and occupational composition are also closely interconnected: Bachelor's degree and income has the r value of  0.72; Bachelor's degree and management occupations has the r value of 0.79; Income and management occupations has the r value of  0.64. Interestingly, all three variables are negatively correlated with Republican voting.
+- This raise an exploratory question that does educational attainment explain Republican voting independently of income and occupational composition, or does its association primarily reflect broader socioeconomic differences between counties?
+
+
+## 2. Full Regression Model
+
+- The full regression model aims to include three broad categories of variables, the Socioeconomic predictors (income, bachelors, and gini); the demographic predictors (white_pct, black_pct, hispanic_pct, log1p(density)); and the occupational predictors (management_pct, service_pct, construction_pct, transportation_pct). A total of 11 variables are selected from 34 potential predictors. 
+- These excluded predictors might contribute to the multicollinearity of the regression model. 
+  - Democratic and other-party vote percentages, along with raw vote counts would introduce mathematical dependencies with Republican vote share.
+  - For educational attainment, Bachelor's degree percentage was selected as the primary measure of educational attainment. Other categories, including high school, associate's degree, and graduate education, were excluded to avoid redundancy among educational categories that collectively describe the same population.
+  - Median income was preferred over mean income because it is less sensitive to extreme values and better represents the income of a typical household.
+  - Population density was selected to capture differences between urban and rural counties. Total population and geographic area were excluded because they measure county size rather than socioeconomic composition and are partly represented through population density.
+  - White, Black, and Hispanic population percentages were retained as major demographic predictors. Other racial categories were excluded to limit model complexity and reduce dependencies among population percentages that collectively sum to approximately 100%.
+```{r FullModel}
+FullModel <- lm(rep_vote ~ income + bachelors + gini + white_pct + black_pct + hispanic_pct + log1p(density) +
+               management_pct + service_pct + construction_pct + transportation_pct, data = ElectionClean)
+summary(FullModel)
+```
+
+**Interpretation**
+Assess the model’s overall fit using R2 and the overall
+F -test for regression. Interpret the estimated coefficients, discuss their statistical significance,
+and assess whether their signs make sense in the context of your problem
+
+## 3. Model Diagnostic
+
+
+
+## 4. Causal Inference
+Income would be a confounder if it causally influences both educational composition and Republican voting and is not itself a consequence of the education variable being studied.
+
+## 7. Model Selection (Ordinary Least Square)
+
+
+## 8. Geographically Weighted Regression & Diagonostic
+
+#### 8.0 Geographic Data Preparation
+```{r Geographic_Data_Preparation, warning=FALSE}
+GeoElectionDf <- ElectionClean %>%
+  mutate(state_key = str_remove_all(str_trim(state), "\\s+"),
+    county_key = str_trim(county) %>%
+      str_to_lower() %>%
+      str_replace_all("ñ", "n") %>%
+      str_replace_all("^st\\. ", "saint ") %>%
+      str_replace_all("^ste\\. ", "sainte ")) %>%
+  filter(!state_key %in% c("Alaska", "Hawaii"))
+
+data("fips_codes", package = "tigris")
+state_lookup <- fips_codes %>%
+  mutate(state_key = str_remove_all(state_name, "\\s+")) %>%
+  dplyr::select(state_key, state_code) %>%
+  distinct()
+GeoElectionDf <- GeoElectionDf %>%
+  inner_join(state_lookup, by = "state_key")
+
+counties_sf <- counties(cb = TRUE, year = 2020) %>%
+  filter(!STATEFP %in% c("02", "15", "60", "66", "69", "72", "78")) %>%
+  mutate(county_key = str_trim(NAMELSAD) %>%
+      str_to_lower() %>%
+      str_replace_all("ñ", "n") %>%
+      str_replace_all("^st\\. ", "saint ") %>%
+      str_replace_all("^ste\\. ", "sainte ")) %>%
+  dplyr::select(STATEFP, GEOID, NAMELSAD, county_key, geometry)
+
+GeoElectionDf <- counties_sf %>%
+  inner_join(GeoElectionDf, by = c("STATEFP" = "state_code", "county_key" = "county_key")) %>%
+  st_transform(crs = 2163)
+```
+
+#### 8.1 GRW Prelimiary Model
+```{r GWR_Model, warning=FALSE}
+gwr_df <- GeoElectionDf %>%
+  filter(if_all(c(rep_vote, income, bachelors, white_pct, gini), ~ is.finite(.x))) %>%
+  mutate(income_std = as.numeric(scale(income)), bachelors_std = as.numeric(scale(bachelors)),
+    white_std = as.numeric(scale(white_pct)), gini_std = as.numeric(scale(gini)))
+
+sp_data <- as(gwr_df, "Spatial")
+gwr_formula <- rep_vote ~ income_std + bachelors_std + white_std + gini_std
+opt_bw <- bw.gwr(formula = gwr_formula, data = sp_data, approach = "CV", kernel = "bisquare", adaptive = TRUE)
+
+gwr_results <- gwr.basic(formula = gwr_formula, data = sp_data, bw = opt_bw, kernel = "bisquare", adaptive = TRUE)
+print(gwr_results)
+```
+```
+## 10. Final Model Selection and Analysis Between OLS & GWR 
+
+
+
