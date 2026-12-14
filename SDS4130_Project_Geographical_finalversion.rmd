@@ -1,0 +1,1081 @@
+---
+title: Exploration of County Level Voting Behavioral in Election 2020
+---
+
+## 0. Data Preparation
+```{r Package_Import, include=FALSE}
+library(nortest)
+library(GWmodel)
+library(sf)
+library(tidyverse)
+library(sf)
+library(tigris)
+library(GWmodel)
+library(sp)
+library(car)
+library(leaps)
+options(tigris_use_cache = TRUE)
+```
+
+```{r Load_Dataset, warning=FALSE}
+
+ElectionDf <- read_csv("~/Desktop/Geographical/US_Election_dataset_v1.csv", show_col_types = FALSE)
+
+#Cleaning
+ElectionClean <- ElectionDf %>%
+  rename(rep_vote = `2020 Republican vote %`, dem_vote = `2020 Democrat vote %`,
+    other_vote = `2020 other vote %`, income = `Median income (dollars)`,
+    bachelors = `Bachelors Degree`, gini = `Gini Index`,
+    population = `Total Population`, density = `Density per square km`,
+    white_pct = `NH-White percentage`, black_pct = `NH-Black percentage`,
+    hispanic_pct = `Hispanic or Latino percentage`, 
+    management_pct = `Percentage engaged in Management, business, science, and arts occupations`,
+    service_pct = `Percentage engaged in Service Occupations`,
+    construction_pct = `Percentage engaged in Resources and Construction`,
+    transportation_pct = `Percentage engaged in Transportation`) %>%
+  drop_na(rep_vote, income, bachelors, gini, white_pct, black_pct, hispanic_pct,
+    density, management_pct, service_pct, construction_pct, transportation_pct) %>%
+  # Restrict to contiguous US (Lower 48 + DC) so OLS and GWR share the exact same N
+  filter(!str_remove_all(str_trim(state), "\\s+") %in% c("Alaska", "Hawaii")) %>%
+  mutate(income = parse_number(as.character(income)), bachelors = parse_number(as.character(bachelors)),
+    log_density = log1p(density),
+    
+    # Standardize all candidate predictors (mean = 0, SD = 1) for OLS & GWR comparability
+    across(c(income, bachelors, gini, white_pct, black_pct, hispanic_pct, log_density, management_pct, service_pct, construction_pct, transportation_pct), ~ as.numeric(scale(.x)), .names = "{.col}_std" ))
+
+```
+At this step the data is standardized for each predictor. This subtracts each column's mean and divides by the standard deviation, resulting in z-scores for each one. This means that the coefficients represent the amount of increase in the response for any 1 standard deviation increase in the predictor. Standardizing is important for comparison between the GWR and the OLS models because it removes units and allows for easy comparison of the magnitude in which each variable affects the response. Standardization is also important for GWR since it calculates a new regression for every single county, large scale differences in predictors can create numerical instabililty which is remedied through standardization.
+
+
+## 1. Initial Data Analysis
+
+#### 1.1 Descriptive statistics Table
+```{r Descriptive_Statistics}
+ElectionClean %>%
+  summarise(across(c(rep_vote, dem_vote, income, bachelors, gini, population, density, white_pct, black_pct, hispanic_pct,
+      management_pct, service_pct, construction_pct, transportation_pct),
+    list(Mean = ~mean(.x, na.rm = TRUE), SD = ~sd(.x, na.rm = TRUE), Min = ~min(.x, na.rm = TRUE),
+      Median = ~median(.x, na.rm = TRUE), Max = ~max(.x, na.rm = TRUE)))) %>%
+  pivot_longer(everything(), names_to = c("Variable", ".value"), names_pattern = "^(.*)_(Mean|SD|Min|Median|Max)$")
+```
+
+#### 1.2 Descriptive statistics Histogram
+```{r Descriptive_histogram, warning=FALSE}
+ElectionClean %>%
+  select(rep_vote, income, bachelors, gini, white_pct, density,
+         management_pct, service_pct, construction_pct, transportation_pct) %>%
+  pivot_longer(cols = everything(), names_to = "Variable", values_to = "Value") %>%
+  ggplot(aes(x = Value)) +
+  geom_histogram(bins = 35, fill = "steelblue", color = "white") +
+  facet_wrap(~Variable, scales = "free", ncol = 3) +
+  theme_minimal() +
+  labs(title = "Distribution of County-Level Variables", x = "Value", y = "Number of Counties")
+```
+
+**Interpretation**
+
+- This table demonstrates what does the average county look like? Namely, on average, Republicans received 64.79% of votes Democrats received 33.41% of the votes within a county, when each county is weighted equally.
+- There are substantial economic differences between counties. The higher mean relative to the median suggests that some especially affluent counties raise the overall average.
+- County populations are extremely right-skewed. Most counties are relatively small, while a limited number of highly populated counties substantially increase the average.
+- Moreover, Population and population density exhibit particularly strong right-skewness, while education and household income also vary considerably. This suggests that the average county may not adequately represent the diversity of socioeconomic conditions across the United States.
+- This descriptive statistics establish substantial county-level heterogeneity in political, demographic, and socioeconomic characteristics. They provide a rationale for examining whether the associations between these characteristics and voting outcomes vary geographically, rather than assuming that one national regression coefficient adequately represents every county.
+
+
+
+#### 1.3 Exploratory Correlations
+
+##### 1.3.1 Education & Voting 
+```{r Education_Voting}
+ggplot(ElectionClean,aes(x = bachelors, y = rep_vote)) +
+  geom_point(alpha = 0.3, color = "steelblue") +
+  geom_smooth(method = "lm", se = TRUE, color = "red") +
+  theme_minimal() +
+  labs(title = "Education and Republican Voting in 2020", x = "Bachelor's Degree (%)", y = "Republican Vote (%)")
+```
+
+
+##### 1.3.2 Socioeconomic & Voting 
+```{r Socioeconomic_Voting}
+ElectionClean %>%
+  select(rep_vote, income, gini, white_pct) %>%
+  pivot_longer(cols = -rep_vote, names_to = "Predictor", values_to = "Value") %>%
+  ggplot(aes(x = Value, y = rep_vote)) +
+  geom_point(alpha = 0.2, color = "steelblue") +
+  geom_smooth(method = "lm", se = FALSE, color = "red") +
+  facet_wrap(~Predictor, scales = "free_x", ncol = 3) +
+  theme_minimal() +
+  labs(title = "Socioeconomic Characteristics and Republican Voting",
+    x = "Predictor Value", y = "2020 Republican Vote (%)")
+```
+
+
+##### 1.3.3 Occupational Structure & Voting
+```{r Occupational_Structure_Voting}
+ElectionClean %>%
+  select(rep_vote, management_pct, service_pct, construction_pct, transportation_pct) %>%
+  pivot_longer(cols = -rep_vote, names_to = "Occupation", values_to = "Percentage") %>%
+  ggplot(aes(x = Percentage, y = rep_vote)) +
+  geom_point(alpha = 0.2, color = "steelblue") +
+  geom_smooth(method = "lm", se = FALSE, color = "red") +
+  facet_wrap(~Occupation, scales = "free_x", ncol = 2) +
+  theme_minimal() +
+  labs(title = "Occupational Composition and Republican Voting in 2020",
+    x = "Percentage in Occupation (%)", y = "2020 Republican Vote (%)")
+```
+
+
+**Interpretation**
+
+- The negative slope of the regression line suggests that areas with higher percentages of bachelor's degree holders generally have lower Republican vote shares. Supported by Gerber et al. (2011) and Jost et al. (2009), who suggests that intellectual curiosity, and tolerance for complexity are associated with liberal ideology.
+- Areas with higher income inequality tend to have lower Republican vote shares. However, most observations are concentrated between Gini coefficients of 0.40 and 0.50, with substantial variation in Republican support. Greater inequality may increase demands for redistribution and economic equality, consistent with economic liberalism. 
+- Higher-income areas generally exhibit lower Republican vote shares. Weeden & Kurzban (2017) emphasize self-interest, including how higher-income individuals may favor conservative economic policies that protect their financial interests, while the negative association does not follow this simple economic self-interest prediction.
+- Areas with higher percentages of White residents tend to have higher Republican vote shares.
+
+
+#### 1.4 Correlation Matrix
+```{r Correlation_Matrix}
+#Numerical Matrix
+cor_data <- ElectionClean %>%
+  select(rep_vote, income, bachelors, gini, white_pct, black_pct, hispanic_pct, density,
+    management_pct, service_pct, construction_pct, transportation_pct)
+cor_matrix <- cor(cor_data, use = "pairwise.complete.obs")
+round(cor_matrix, 2)
+
+#HeatMap
+as.data.frame(as.table(cor_matrix)) %>%
+  ggplot(aes(x = Var1, y = Var2, fill = Freq)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", Freq)), size = 3) +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red",  midpoint = 0, limits = c(-1, 1), name = "Correlation") +
+  coord_equal() +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), axis.title = element_blank()) +
+  labs(title = "Correlation Heatmap of County-Level Variables")
+
+```
+
+
+**Interpretation**
+
+- The heatmap identifies several relatively strong correlations among your independent variables, where there are strong correlation between bachelor's degree attainment and management occupations (r = 0.79). This is theoretically understandable because management, science, and professional occupations often require higher educational qualifications.
+- Education, income, and occupational composition are also closely interconnected: Bachelor's degree and income has the r value of  0.72; Bachelor's degree and management occupations has the r value of 0.79; Income and management occupations has the r value of  0.64. Interestingly, all three variables are negatively correlated with Republican voting.
+- This raise an exploratory question that does educational attainment explain Republican voting independently of income and occupational composition, or does its association primarily reflect broader socioeconomic differences between counties?
+
+
+## 2. Full Regression Model
+
+- The full regression model aims to include three broad categories of variables, the Socioeconomic predictors (income, bachelors, and gini); the demographic predictors (white_pct, black_pct, hispanic_pct, log1p(density)); and the occupational predictors (management_pct, service_pct, construction_pct, transportation_pct). A total of 11 variables are selected from 34 potential predictors. 
+- These excluded predictors might contribute to the multicollinearity of the regression model. 
+  - Democratic and other-party vote percentages, along with raw vote counts would introduce mathematical dependencies with Republican vote share.
+  - For educational attainment, Bachelor's degree percentage was selected as the primary measure of educational attainment. Other categories, including high school, associate's degree, and graduate education, were excluded to avoid redundancy among educational categories that collectively describe the same population.
+  - Median income was preferred over mean income because it is less sensitive to extreme values and better represents the income of a typical household.
+  - Population density was selected to capture differences between urban and rural counties. Total population and geographic area were excluded because they measure county size rather than socioeconomic composition and are partly represented through population density.
+  - White, Black, and Hispanic population percentages were retained as major demographic predictors. Other racial categories were excluded to limit model complexity and reduce dependencies among population percentages that collectively sum to approximately 100%.
+```{r FullModel}
+FullModel <- lm(rep_vote ~ income + bachelors + gini + white_pct + black_pct + hispanic_pct + log1p(density) +
+               management_pct + service_pct + construction_pct + transportation_pct, data = ElectionClean)
+summary(FullModel)
+
+vif(FullModel)
+FullModel <- lm(rep_vote ~ income + bachelors + gini + white_pct + black_pct  + log1p(density) +
+               management_pct + service_pct + construction_pct, data = ElectionClean)
+```
+
+#### 2.2 VIF Test 
+```{r Multicollinearity_by_VIF}
+FullModel <- lm(rep_vote ~ income + bachelors + gini + white_pct + black_pct  + log1p(density) +
+               management_pct + service_pct + construction_pct, data = ElectionClean)
+
+print('After removing transportation occupation and hispanic percentage: ')
+vif(FullModel)
+```
+***Interpretation***
+A low Variable Inflation Factor (VIF) is desirable as it suggests lower multicollinearity. With all the variables included, the white, black, and hispanic factors were very high, and same with management and transportation occupation variables. By removing one of the demographic factors: hispanic population, multicollinearity of all the demographics significantly reduced. This is because in most counties, the combination of white, black, and hispanic percentages sums to nearly 100%, meaning one of those is almost fully dependent on the other two. By having all 3, there is redundant information. The same logic applies to having all of the occupations represented as variables in the model. By removing one of them, in this case transportation, the score for the other occupational sectors was reduced.
+
+
+## 3. Model Selection by Stepwise Appraoch
+```{r ModelSelection_w4_parameters}
+n <- nobs(FullModel)
+
+# 1. AIC stepwise
+m_aic <- step(FullModel, direction = "both", k = 2, trace = 0)
+
+# 2. BIC stepwise
+m_bic <- step(FullModel, direction = "both", k = log(n), trace = 0)
+
+# 3. Mallows' Cp
+all_sub <- regsubsets(rep_vote ~ income + bachelors + gini + white_pct + black_pct +
+                        log1p(density) + management_pct + service_pct + construction_pct,
+                      data = ElectionClean, nvmax = 9)
+s <- summary(all_sub)
+data.frame(size = 1:9, Cp = s$cp, BIC = s$bic, AdjR2 = s$adjr2)
+best_cp <- which.min(s$cp)
+coef(all_sub, best_cp)
+
+# 4. ANOVA: one-step partial F-tests, then joint nested test
+drop1(FullModel, test = "F")
+m_reduced <- update(FullModel, . ~ . - income - gini)
+anova(m_reduced, FullModel)
+
+# Summary: which variables each method keeps
+list(AIC = attr(terms(m_aic), "term.labels"),
+     BIC = attr(terms(m_bic), "term.labels"),
+     Cp  = names(coef(all_sub, best_cp))[-1])
+```
+
+
+**Interpretation**
+Approach. We started from the nine-predictor model left after the VIF screening. To decide which predictors to keep, we compared four selection criteria, including AIC, BIC, Cp, and nested-ANOVA comaprison. We used two search strategies. First, stepwise selection (step()) with both the AIC and BIC penalties. At each round it tried removing or re-adding every predictor, kept the change that improved the criterion most, and stopped when nothing improved. Second, because there are only nine candidate predictors, we ran an exhaustive best-subset search (regsubsets()). It checked all 512 possible combinations and reported the best model of each size. This rules out the chance that stepwise selection missed a better combination.
+
+
+```{r FinalModelCheck}
+FinalModel <- lm(rep_vote ~ bachelors + white_pct + black_pct  + log1p(density) + management_pct + service_pct + construction_pct, data = ElectionClean)
+
+summary(FinalModel)
+```
+
+
+## 4. Model Diagnostic
+#### 4.1 Constant variance
+##### 4.1.1 Residuals vs Fitted
+```{r Baseline_Linearity, echo=FALSE, results='asis', fig.width=7, fig.height=5}
+plot(FinalModel, which = 1, id.n = 0)
+
+reset_p <- lmtest::resettest(FinalModel, power = 2:3)$p.value
+reset_text <- if (reset_p < 0.05) {
+  "The RESET test suggests that the baseline model may miss some systematic structure."} else {
+  "The RESET test did not detect evidence of functional-form misspecification."}
+
+cat(sprintf("\n\n**Conclusion.** %s RESET p-value = %s.\n\n", reset_text, format.pval(reset_p, digits = 3)))
+```
+Residuals were centered near zero across much of the fitted range, but the smooth curve turned downward above a fitted Republican vote share of roughly 80%. This suggests that the baseline OLS model tended to overpredict vote share for counties with high fitted values. The RESET test also indicated that the model may be missing systematic structure $p < 2 \times 10^{-16}$.
+
+##### 4.1.2 Constant Variance
+```{r Baseline_Variance, echo=FALSE, results='asis', fig.width=7, fig.height=5}
+plot(FinalModel, which = 3, id.n = 0)
+
+bp_p <- lmtest::bptest(FinalModel)$p.value
+bp_text <- if (bp_p < 0.05) {
+  "The Breusch–Pagan test indicates that residual variance is nonconstant."
+} else {"The Breusch–Pagan test did not detect evidence of nonconstant residual variance."}
+
+cat(sprintf("\n\n**Conclusion.** %s Breusch–Pagan p-value = %s.\n\n", bp_text, format.pval(bp_p, digits = 3)))
+```
+The Scale–Location plot shows that residual magnitudes generally decrease at higher fitted Republican vote shares. The Breusch–Pagan test provides evidence of nonconstant error variance in the baseline OLS model $p < 2 \times 10^{-16}$. We therefore report HC3 heteroskedasticity-robust standard errors for the final OLS coefficients.
+
+### 4.2 Normality Check
+```{r Baseline_Normality, echo=FALSE, results='asis', fig.width=7, fig.height=5}
+plot(FinalModel, which = 2, id.n = 3)
+
+std_residuals <- rstandard(FinalModel)
+lower_tail <- sum(std_residuals < -3, na.rm = TRUE)
+upper_tail <- sum(std_residuals > 3, na.rm = TRUE)
+
+cat(sprintf(
+  paste0(
+    "\n\n**Conclusion.** Among %d counties, %d had standardized residuals ",
+    "below -3 and %d had standardized residuals above 3. ",
+    "These counts describe the extreme residuals in each tail.\n\n"),
+  nobs(FullModel), lower_tail, upper_tail))
+
+shapiro.test(resid(FullModel))        # works for n ≤ 5000
+nortest::ad.test(resid(FullModel))    # Anderson–Darling, a good second check
+```
+
+The standardized residuals follow the normal reference line closely through the center of the Q–Q plot, with a clear departure in the lower tail. Of the 3,107 counties, 24 had standardized residuals below −3, compared with 4 above 3. This indicates that the baseline OLS model produced more extreme overpredictions than extreme underpredictions.
+
+
+### 4.3 Leverage, Outliers, and Influence
+
+```{r Baseline_Influence_Setup, include=FALSE}
+# Match the model's observations to county names in ElectionClean
+ols_rows <- match(rownames(model.frame(FullModel)), rownames(ElectionClean))
+stopifnot(!anyNA(ols_rows))
+ols_sample <- ElectionClean[ols_rows, ]
+
+# Add spaces to state names ("NewMexico" -> "New Mexico")
+clean_state <- function(x) {
+  x <- gsub("([a-z])([A-Z])", "\\1 \\2", x)
+  sub("Districtof", "District of", x)
+}
+
+n <- nobs(FullModel)
+p <- length(coef(FullModel))
+
+# Cutoffs
+lev_cutoff   <- 2 * p / n                  # high leverage
+res_cutoff   <- 3                          # large studentized residual
+cook_cutoff  <- 4 / n                      # influence screening
+cook_serious <- qf(0.5, p, n - p)          # serious influence (F median)
+
+diag_tab <- tibble::tibble(
+  County   = paste(ols_sample$county, clean_state(ols_sample$state), sep = ", "),
+  Leverage = unname(hatvalues(FullModel)),
+  StudRes  = unname(rstudent(FullModel)),
+  Cook     = unname(cooks.distance(FullModel))) %>%
+  
+  mutate(
+    Bonf_p      = pmin(1, n * 2 * pt(-abs(StudRes), df = n - p - 1)),
+    High_Lev    = Leverage > lev_cutoff,
+    Outlier     = abs(StudRes) > res_cutoff,
+    Influential = Cook > cook_cutoff,
+    N_flags     = High_Lev + Outlier + Influential)
+
+# Helper: top-10 bar chart
+top10_plot <- function(data, var, cutoff, title, xlab) {
+  top <- data %>% arrange(desc(abs(.data[[var]]))) %>% slice_head(n = 10)
+  ggplot(top, aes(x = abs(.data[[var]]), y = reorder(County, abs(.data[[var]])))) +
+    geom_col(fill = "steelblue") +
+    geom_vline(xintercept = cutoff, linetype = "dashed") +
+    labs(title = title, x = xlab, y = NULL) +
+    theme_minimal()
+}
+```
+
+#### 4.3.1 High-Leverage Observations
+```{r Baseline_Leverage, echo=FALSE, results='asis', fig.width=7, fig.height=4.5}
+print(top10_plot(diag_tab, "Leverage", lev_cutoff,
+                 "Counties with the Highest Leverage", "Hat value"))
+
+top_lev <- diag_tab %>% arrange(desc(Leverage))
+cat(sprintf(
+  paste0("\n\n**Conclusion.** %d counties (%.1f%%) exceeded the 2p/n leverage cutoff (%.4f). ",
+         "%s had the highest leverage (%.3f). High-leverage counties have unusual ",
+         "combinations of predictor values; leverage alone does not imply that a county ",
+         "distorts the fit.\n\n"),
+  sum(diag_tab$High_Lev), 100 * mean(diag_tab$High_Lev), lev_cutoff,
+  top_lev$County[1], top_lev$Leverage[1]))
+```
+
+#### 4.3.2 Outliers in the Response
+
+```{r Baseline_Outliers, echo=FALSE, results='asis', fig.width=7, fig.height=4.5}
+print(top10_plot(diag_tab, "StudRes", res_cutoff,
+                 "Counties with the Largest Studentized Residuals", "|Studentized residual|"))
+
+top_res <- diag_tab %>% arrange(desc(abs(StudRes)))
+cat(sprintf(
+  paste0("\n\n**Conclusion.** %d counties had |studentized residual| > 3 ",
+         "(%d below -3, %d above 3). %d remained significant after a Bonferroni correction. ",
+         "The largest was %s (%.2f). Negative residuals mean the model overpredicted ",
+         "Republican vote share.\n\n"),
+  sum(diag_tab$Outlier), sum(diag_tab$StudRes < -res_cutoff), sum(diag_tab$StudRes > res_cutoff),
+  sum(diag_tab$Bonf_p < 0.05), top_res$County[1], top_res$StudRes[1]))
+```
+
+#### 4.3.3 Influential Observations
+```{r Baseline_Influence, echo=FALSE, results='asis', fig.width=7, fig.height=4.5}
+print(top10_plot(diag_tab, "Cook", cook_cutoff,
+                 "Counties with the Largest Cook's Distances", "Cook's distance"))
+
+top_cook <- diag_tab %>% arrange(desc(Cook))
+cat(sprintf(
+  paste0("\n\n**Conclusion.** %s had the largest Cook's distance (%.3f). ",
+         "%d counties (%.1f%%) exceeded the 4/n screening threshold (%.4f), ",
+         "but none approached the conventional threshold for serious influence (%.2f). ",
+         "All counties were therefore retained.\n\n"),
+  top_cook$County[1], top_cook$Cook[1],
+  sum(diag_tab$Influential), 100 * mean(diag_tab$Influential),
+  cook_cutoff, cook_serious))
+```
+To check for outliers, we computed studentized residuals for every county. Twenty-eight counties had residuals beyond ±3. If the errors were normal, we would expect only about eight by chance. Twenty-four of the 28 were negative, meaning the model predicted these counties to be more Republican than they actually were. This matches the heavier lower tail in the normal Q–Q plot. After a Bonferroni correction for testing 3,107 counties at once, only Oglala Lakota County, South Dakota (studentized residual = −4.47) remained a significant outlier.
+
+To check influence, we used Cook's distance, which measures how much the estimated coefficients would change if a single county were removed. De Baca County, New Mexico had the largest Cook's distance (0.046). Although 197 counties (6.3%) exceeded the 4/n screening threshold of 0.0013, none came close to the conventional threshold for serious influence (0.93). No single county meaningfully changes the fitted model, so all counties were retained.
+
+The most extreme and influential counties follow a clear pattern. Many are Native American reservation counties (Oglala Lakota and Todd in South Dakota, Sioux in North Dakota) or heavily Hispanic counties (Presidio in Texas; Costilla and Saguache in Colorado). In these communities, Republican support was much lower than the model expected. The model has no Native American share variable, and Hispanic share was removed to reduce multicollinearity. It therefore sees these counties only as having "low White and low Black" populations and cannot capture their distinct voting patterns. These large residuals point to omitted demographic factors rather than data errors, and they suggest that the model's explanatory power is weakest for communities whose racial and ethnic composition is not directly represented among the predictors.
+
+
+#### 4.4 Diagnostic Checks for the Final OLS Model
+```{r FinalModel_Diagnostics, echo=FALSE, fig.width=10, fig.height=8}
+# Diagnostic plots for the seven-predictor model
+old_par <- par(mfrow = c(2, 2))
+
+plot(FinalModel, which = 1, id.n = 0)
+plot(FinalModel, which = 2, id.n = 3)
+plot(FinalModel, which = 3, id.n = 0)
+plot(FinalModel, which = 5, id.n = 3)
+
+par(old_par)
+```
+
+```{r FinalModel_Tests, echo=FALSE}
+# Statistical diagnostic tests
+final_tests <- tibble::tibble(
+  Test = c(
+    "Ramsey RESET",
+    "Breusch-Pagan",
+    "Shapiro-Wilk",
+    "Anderson-Darling"
+  ),
+  P_value = c(
+    lmtest::resettest(FinalModel, power = 2:3)$p.value,
+    lmtest::bptest(FinalModel)$p.value,
+    shapiro.test(residuals(FinalModel))$p.value,
+    nortest::ad.test(residuals(FinalModel))$p.value
+  )
+)
+
+final_tests$P_value <- format.pval(
+  final_tests$P_value, digits = 4
+)
+
+knitr::kable(final_tests, caption = "Final OLS Diagnostic Tests")
+```
+
+```{r FinalModel_Influence, echo=FALSE}
+# Leverage, outliers and influential observations
+n_final <- nobs(FinalModel)
+p_final <- length(coef(FinalModel))
+
+final_leverage <- hatvalues(FinalModel)
+final_studentized <- rstudent(FinalModel)
+final_cook <- cooks.distance(FinalModel)
+
+final_diagnostics <- tibble::tibble(
+  Measure = c(
+    "Number of observations",
+    "Number of predictors",
+    "High leverage observations",
+    "Studentized residuals below -3",
+    "Studentized residuals above 3",
+    "Cook's distance above 4/n",
+    "Maximum Cook's distance"
+  ),
+  Value = c(
+    n_final,
+    p_final - 1,
+    sum(final_leverage > 2 * p_final / n_final),
+    sum(final_studentized < -3),
+    sum(final_studentized > 3),
+    sum(final_cook > 4 / n_final),
+    max(final_cook)
+  )
+)
+
+knitr::kable(
+  final_diagnostics,
+  digits = 4,
+  caption = "Influence Diagnostics for the Final OLS Model"
+)
+```
+
+```{r FinalModel_VIF, echo=FALSE, fig.width=8, fig.height=5}
+# Multicollinearity among the retained predictors
+final_vif <- car::vif(FinalModel)
+
+vif_data <- tibble::tibble(
+  Predictor = names(final_vif),
+  VIF = as.numeric(final_vif)
+)
+
+ggplot(vif_data, aes(x = VIF, y = reorder(Predictor, VIF))) +
+  geom_col(fill = "steelblue") +
+  geom_vline(
+    xintercept = 5,
+    linetype = "dashed",
+    color = "red"
+  ) +
+  labs(
+    title = "Variance Inflation Factors for the Final OLS Model",
+    x = "Variance Inflation Factor",
+    y = NULL
+  ) +
+  theme_minimal()
+
+knitr::kable(vif_data, digits = 3)
+```
+
+## 5. Final Model Analysis (Ordinary Least Square)
+#### 5.1 Comparison of Candidate OLS Models
+```{r OLS_Model_Selection, echo=FALSE, results='asis', fig.width=8, fig.height=4}
+# Use the same counties in all candidate models.
+OLS_Baseline <- update(FullModel, data = ols_sample, na.action = na.fail)
+
+# Select a subset of the original predictors.
+OLS_Stepwise <- step(OLS_Baseline, direction = "both", trace = 0)
+
+# Allow the associations with income and population density to curve.
+OLS_Quadratic <- update(
+  OLS_Baseline,. ~ . + I((income / 10000)^2) + I(log1p(density)^2))
+
+ols_candidates <- list(
+  "Nine-predictor baseline" = OLS_Baseline,
+  "Stepwise OLS" = OLS_Stepwise,
+  "OLS with quadratic terms" = OLS_Quadratic
+)
+
+ols_comparison <- tibble::tibble(
+  Model = names(ols_candidates),
+  Counties = vapply(ols_candidates, nobs, numeric(1)),
+  AIC = vapply(ols_candidates, AIC, numeric(1)),
+  Adjusted_R2 = vapply(
+    ols_candidates,
+    function(model) summary(model)$adj.r.squared,
+    numeric(1)
+  )
+) %>%
+  mutate(Delta_AIC = AIC - min(AIC)) %>%
+  arrange(AIC)
+
+best_model <- ols_comparison$Model[1]
+OLS_Final <- ols_candidates[[best_model]]
+baseline_terms <- attr(terms(OLS_Baseline), "term.labels")
+final_terms <- attr(terms(OLS_Final), "term.labels")
+
+ggplot(ols_comparison, aes(x = Delta_AIC, y = reorder(Model, -Delta_AIC))) +
+  geom_point(size = 4, color = "steelblue") +
+  labs(
+    title = "Comparison of Candidate OLS Models",
+    x = "AIC above the minimum",
+    y = NULL
+  ) +
+  theme_minimal()
+
+knitr::kable(ols_comparison, digits = 3)
+
+cat(sprintf(
+  paste0(
+    "\n\n**Conclusion.** The %s model had the lowest AIC among the ",
+    "candidate models (%.2f), with an adjusted R-squared of %.3f. ",
+    "The selected model was carried forward for residual diagnostics.\n\n"
+  ),
+  best_model, ols_comparison$AIC[1], ols_comparison$Adjusted_R2[1]
+))
+
+cat(
+  "**Selected OLS formula.** `",
+  paste(deparse(formula(OLS_Final)), collapse = " "),
+  "`\n\n", sep = ""
+)
+```
+Among the three models fitted to the same 3,107 counties, the seven-predictor stepwise OLS model had the lowest AIC (23,008.58) and an adjusted $R^2$ of 0.630. It excluded median income and the Gini index from the nine-predictor baseline. The residual smooth still bent downward at high fitted vote shares, suggesting that the selected model continued to overpredict Republican vote share for some counties in that range.
+
+#### 5.2 Final OLS Coefficients
+```{r OLS_Final_Coefficients, echo=FALSE, fig.width=8, fig.height=5}
+hc3 <- lmtest::coeftest(
+  OLS_Final,
+  vcov. = sandwich::vcovHC(OLS_Final, type = "HC3")
+)
+predictor_sd <- apply(
+  model.matrix(OLS_Final)[, final_terms, drop = FALSE],
+  2, sd
+)
+critical_value <- qt(0.975, df.residual(OLS_Final))
+
+coef_plot <- tibble::tibble(
+  Predictor = final_terms,
+  Estimate = unname(hc3[final_terms, 1] * predictor_sd),
+  SE = unname(hc3[final_terms, 2] * predictor_sd)
+) %>%
+  mutate(
+    Lower = Estimate - critical_value * SE,
+    Upper = Estimate + critical_value * SE,
+    Label = reorder(Predictor, Estimate)
+  )
+
+ggplot(coef_plot, aes(x = Estimate, y = Label)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "gray50") +
+  geom_segment(
+    aes(x = Lower, xend = Upper, yend = Label),
+    color = "steelblue"
+  ) +
+  geom_point(size = 3, color = "steelblue") +
+  labs(
+    title = "Final OLS Coefficients with 95% HC3 Confidence Intervals",
+    x = "Change in Republican vote share (percentage points) per one SD",
+    y = NULL
+  ) +
+  theme_minimal()
+
+knitr::kable(
+  select(coef_plot, Predictor, Estimate, Lower, Upper),
+  digits = 2
+)
+```
+Holding the other predictors constant, a one-standard-deviation increase in the non-Hispanic White population share was associated with a 5.6-percentage-point higher Republican vote share. A one-standard-deviation increase in the share of residents with a bachelor’s degree was associated with a 5.1-percentage-point lower Republican vote share. These were the largest positive and negative associations in the selected model, respectively. The 95% HC3 confidence intervals for all seven coefficients excluded zero.
+
+
+```{r}
+#### 5.2 Quadratic Extension of the Final Model
+# Add squared terms for the two predictors that showed curvature in the CR plots
+OLS_Quad <- update(FinalModel, . ~ . + I(white_pct^2) + I(black_pct^2))
+
+# 1. Compare fit
+quad_comp <- tibble::tibble(
+  Model    = c("Final (linear)", "Final + white² + black²"),
+  AIC      = c(AIC(FinalModel), AIC(OLS_Quad)),
+  BIC      = c(BIC(FinalModel), BIC(OLS_Quad)),
+  Adj_R2   = c(summary(FinalModel)$adj.r.squared, summary(OLS_Quad)$adj.r.squared)
+) %>% mutate(Delta_AIC = AIC - min(AIC), Delta_BIC = BIC - min(BIC))
+print(knitr::kable(quad_comp, digits = 3))
+
+# 2. Nested F-test
+quad_anova <- anova(FinalModel, OLS_Quad)
+print(knitr::kable(as.data.frame(quad_anova), digits = 4))
+
+# 3. Squared-term coefficients with HC3 robust SEs
+quad_hc3 <- lmtest::coeftest(OLS_Quad, vcov. = sandwich::vcovHC(OLS_Quad, type = "HC3"))
+print(knitr::kable(quad_hc3[c("I(white_pct^2)", "I(black_pct^2)"), , drop = FALSE], digits = 5))
+
+cat(sprintf(
+  paste0("\n\n**Conclusion.** Adding squared White and Black shares lowered AIC by %.1f ",
+         "and BIC by %.1f, and raised adjusted R² from %.3f to %.3f ",
+         "(nested F = %.1f, p = %s).\n\n"),
+  quad_comp$AIC[1] - quad_comp$AIC[2], quad_comp$BIC[1] - quad_comp$BIC[2],
+  quad_comp$Adj_R2[1], quad_comp$Adj_R2[2],
+  quad_anova$F[2], format.pval(quad_anova$`Pr(>F)`[2], digits = 3)))
+```
+
+```{r}
+# Predicted vote share across White / Black share, other predictors at their means
+effect_curve <- function(model, var) {
+  base <- as.data.frame(lapply(model.frame(FinalModel)[, -1, drop = FALSE], mean))
+  names(base) <- all.vars(formula(FinalModel))[-1]
+  grid <- seq(min(ElectionClean[[var]]), max(ElectionClean[[var]]), length.out = 100)
+  nd <- base[rep(1, 100), ]; nd[[var]] <- grid
+  # log1p(density) uses the raw density column: set it to the mean density on the log scale
+  nd$density <- expm1(mean(log1p(ElectionClean$density)))
+  p <- predict(model, newdata = nd, interval = "confidence")
+  tibble::tibble(x = grid, fit = p[, "fit"], lwr = p[, "lwr"], upr = p[, "upr"], Variable = var)
+}
+
+curves <- bind_rows(
+  effect_curve(OLS_Quad,   "white_pct") %>% mutate(Model = "Quadratic"),
+  effect_curve(FinalModel, "white_pct") %>% mutate(Model = "Linear"),
+  effect_curve(OLS_Quad,   "black_pct") %>% mutate(Model = "Quadratic"),
+  effect_curve(FinalModel, "black_pct") %>% mutate(Model = "Linear")
+)
+
+ggplot(curves, aes(x = x, y = fit, color = Model, fill = Model)) +
+  geom_ribbon(aes(ymin = lwr, ymax = upr), alpha = 0.15, color = NA) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~ Variable, scales = "free_x",
+             labeller = as_labeller(c(white_pct = "White share (%)", black_pct = "Black share (%)"))) +
+  scale_color_manual(values = c(Linear = "grey50", Quadratic = "steelblue")) +
+  scale_fill_manual(values = c(Linear = "grey50", Quadratic = "steelblue")) +
+  labs(title = "Predicted Republican vote share (other predictors at their means)",
+       x = NULL, y = "Predicted Republican vote share (%)") +
+  theme_minimal()
+
+# Slope of each variable at selected values: d(rep_vote)/dx = b1 + 2*b2*x
+b <- coef(OLS_Quad)
+slopes <- tibble::tibble(
+  Value = c(10, 30, 50, 70, 90),
+  White_slope = b["white_pct"] + 2 * b["I(white_pct^2)"] * c(10, 30, 50, 70, 90),
+  Black_slope = b["black_pct"] + 2 * b["I(black_pct^2)"] * c(10, 30, 50, 70, 90)
+)
+knitr::kable(slopes, digits = 3,
+             col.names = c("Share (%)", "Effect of +1 pt White", "Effect of +1 pt Black"))
+```
+
+```{r}
+car::crPlots(OLS_Quad, terms = ~ white_pct + black_pct)   # curvature should now be captured
+
+old_par <- par(mfrow = c(2, 2)); plot(OLS_Quad, which = c(1, 2, 3, 5)); par(old_par)
+
+rbind(Linear    = c(BP = unname(lmtest::bptest(FinalModel)$statistic),
+                    RESET_p = lmtest::resettest(FinalModel, power = 2:3)$p.value,
+                    Resid_below_neg3 = sum(rstandard(FinalModel) < -3)),
+      Quadratic = c(BP = unname(lmtest::bptest(OLS_Quad)$statistic),
+                    RESET_p = lmtest::resettest(OLS_Quad, power = 2:3)$p.value,
+                    Resid_below_neg3 = sum(rstandard(OLS_Quad) < -3)))
+```
+#### 5.3 Final Model Diagnostics
+```{r Final_OLS_Diagnostic_Check, echo=FALSE, fig.width=9, fig.height=7}
+old_par <- par(mfrow = c(2, 2))
+plot(OLS_Final, which = c(1, 2, 3, 5))
+par(old_par)
+
+lmtest::bptest(OLS_Final)
+```
+The selected seven-predictor OLS model had the lowest AIC among the candidate models. Its residual smooth still turned downward at high fitted vote shares, suggesting that the model continued to overpredict Republican vote share for some counties in that range.
+
+## 6. Geographically Weighted Regression & Diagonostic
+
+#### 6.0 Geographic Data Preparation
+```{r Geographic_Data_Preparation, warning=FALSE}
+GeoElectionDf <- ElectionClean %>%
+  mutate(state_key = str_remove_all(str_trim(state), "\\s+"),
+    county_key = str_trim(county) %>%
+      str_to_lower() %>%
+      str_replace_all("ñ", "n") %>%
+      str_replace_all("^st\\. ", "saint ") %>%
+      str_replace_all("^ste\\. ", "sainte ")) %>%
+  filter(!state_key %in% c("Alaska", "Hawaii"))
+
+data("fips_codes", package = "tigris")
+state_lookup <- fips_codes %>%
+  mutate(state_key = str_remove_all(state_name, "\\s+")) %>%
+  dplyr::select(state_key, state_code) %>%
+  distinct()
+GeoElectionDf <- GeoElectionDf %>%
+  inner_join(state_lookup, by = "state_key")
+
+counties_sf <- counties(cb = TRUE, year = 2020) %>%
+  filter(!STATEFP %in% c("02", "15", "60", "66", "69", "72", "78")) %>%
+  mutate(county_key = str_trim(NAMELSAD) %>%
+      str_to_lower() %>%
+      str_replace_all("ñ", "n") %>%
+      str_replace_all("^st\\. ", "saint ") %>%
+      str_replace_all("^ste\\. ", "sainte ")) %>%
+  dplyr::select(STATEFP, GEOID, NAMELSAD, county_key, geometry)
+
+GeoElectionDf <- counties_sf %>%
+  inner_join(GeoElectionDf, by = c("STATEFP" = "state_code", "county_key" = "county_key")) %>%
+  st_transform(crs = 2163)
+```
+
+```{r}
+cat("Counties in OLS data:   ", nrow(ElectionClean), "\n")
+cat("Counties matched to map:", nrow(GeoElectionDf), "\n")
+cat("Duplicated GEOIDs:      ", sum(duplicated(GeoElectionDf$GEOID)), "\n")
+```
+
+
+
+#### 6.1 GWR Prelimiary Model
+```{r GWR_Model, warning=FALSE}
+gwr_df <- GeoElectionDf %>%
+  filter(if_all(c(rep_vote, income, bachelors, white_pct, gini), ~ is.finite(.x))) %>%
+  mutate(income_std = as.numeric(scale(income)), bachelors_std = as.numeric(scale(bachelors)),
+    white_std = as.numeric(scale(white_pct)), gini_std = as.numeric(scale(gini)))
+
+sp_data <- as(gwr_df, "Spatial")
+gwr_formula <- rep_vote ~ income_std + bachelors_std + white_std + gini_std
+opt_bw <- bw.gwr(formula = gwr_formula, data = sp_data, approach = "CV", kernel = "bisquare", adaptive = TRUE)
+
+gwr_results <- gwr.basic(formula = gwr_formula, data = sp_data, bw = opt_bw, kernel = "bisquare", adaptive = TRUE)
+print(gwr_results)
+```
+
+#### 6.2 Justification for GWR 
+
+```{r}
+library(spdep)
+gwr_tbl <- st_drop_geometry(gwr_df)
+n_geo <- nrow(gwr_tbl)
+prelim_vars <- c("income_std", "bachelors_std", "white_std", "gini_std")
+
+# Spatial weights: 8 nearest neighbors by county centroid to avoid island counties with no neighbors
+coords <- st_coordinates(st_centroid(st_geometry(gwr_df)))
+lw <- nb2listw(knn2nb(knearneigh(coords, k = 8)), style = "W")
+
+# Are the OLS residuals spatially clustered?
+ols_prelim <- lm(gwr_formula, data = gwr_tbl)
+moran_prelim <- lm.morantest(ols_prelim, lw)
+moran_prelim
+
+# Do local coefficients vary more than OLS sampling error would explain?
+# local IQR > 2 x global SE suggests real spatial variation.
+prelim_sdf <- as.data.frame(gwr_results$SDF)
+ols_se <- summary(ols_prelim)$coefficients[prelim_vars, "Std. Error"]
+
+variation <- tibble(
+  Predictor = prelim_vars,
+  OLS       = unname(coef(ols_prelim)[prelim_vars]),
+  Local_Min = sapply(prelim_vars, \(v) min(prelim_sdf[[v]])),
+  Local_Q1  = sapply(prelim_vars, \(v) quantile(prelim_sdf[[v]], 0.25)),
+  Local_Med = sapply(prelim_vars, \(v) median(prelim_sdf[[v]])),
+  Local_Q3  = sapply(prelim_vars, \(v) quantile(prelim_sdf[[v]], 0.75)),
+  Local_Max = sapply(prelim_vars, \(v) max(prelim_sdf[[v]])),
+  IQR       = Local_Q3 - Local_Q1,
+  Two_SE    = 2 * unname(ols_se)
+) %>%
+  mutate(Varies = IQR > Two_SE)
+knitr::kable(variation, digits = 2)
+
+#Fit comparison on the same counties and predictors (same AICc formula GWmodel uses)
+aicc_gw <- function(rss, n, trS) n * log(rss / n) + n * log(2 * pi) + n * (n + trS) / (n - 2 - trS)
+tibble(
+  Model  = c("OLS (4 predictors)", "Preliminary GWR"),
+  AICc   = c(aicc_gw(deviance(ols_prelim), n_geo, length(coef(ols_prelim))),
+             gwr_results$GW.diagnostic$AICc),
+  Adj_R2 = c(summary(ols_prelim)$adj.r.squared, gwr_results$GW.diagnostic$gwR2.adj)
+) %>% knitr::kable(digits = 3)
+```
+The OLS residuals show strong positive spatial autocorrelation (Moran's I = 0.670, z = 77.3, p < 2.2 × 10⁻¹⁶): counties with similar residuals cluster together, so the global model systematically over- or under-predicts Republican vote share by region. The preliminary GWR shows that all four coefficients vary well beyond what OLS sampling error would explain, with each local interquartile range between roughly 5 and 15 times twice the corresponding OLS standard error. Two coefficients change sign across counties. Income ranges from −8.6 to +13.5; although its OLS estimate is slightly negative (−0.86), its median local estimate is positive (+1.15), suggesting that the national coefficient conceals opposing regional relationships. The Gini index ranges from −7.8 to +4.4. Educational attainment is negatively associated with Republican vote share in most counties (median −6.3) but varies widely in strength, while the non-Hispanic White share is positive everywhere, with a median local effect (11.95) about 45% larger than the OLS estimate (8.28). Allowing coefficients to vary also improves fit substantially: on the same four predictors and counties, the GWR lowers AICc from 23,936.6 to 19,350.5 and raises adjusted R² from 0.50 to 0.90. Together, these results support fitting a final GWR model.
+
+#### 6.3 GWR Variable selection 
+
+```{r}
+cand_std <- c("income_std", "bachelors_std", "gini_std", "white_pct_std", "black_pct_std",
+              "log_density_std", "management_pct_std", "service_pct_std", "construction_pct_std")
+
+# Forward selection by AICc, holding the bandwidth at the preliminary value
+gwr_sel <- model.selection.gwr(DeVar = "rep_vote", InDeVars = cand_std, data = sp_data,
+                               bw = opt_bw, approach = "AICc", adaptive = TRUE,
+                               kernel = "bisquare")
+gwr_sel_df <- as.data.frame(gwr_sel[[2]])
+colnames(gwr_sel_df) <- c("bw", "AIC", "AICc", "RSS")
+
+sorted <- model.sort.gwr(gwr_sel, numVars = length(cand_std), ruler.vector = gwr_sel_df$AICc)
+model.view.gwr("rep_vote", cand_std, model.list = sorted[[1]])
+plot(sorted[[2]][, 3], type = "b", pch = 20, xlab = "Model number (sorted)", ylab = "AICc",
+     main = "GWR forward selection")
+
+best_idx <- which.min(gwr_sel_df$AICc)
+gwr_selected_vars <- all.vars(as.formula(gwr_sel[[1]][[best_idx]][[1]]))[-1]
+
+# Predictors chosen by OLS selection
+term_to_std <- c(income = "income_std", bachelors = "bachelors_std", gini = "gini_std",
+                 white_pct = "white_pct_std", black_pct = "black_pct_std",
+                 "log1p(density)" = "log_density_std", management_pct = "management_pct_std",
+                 service_pct = "service_pct_std", construction_pct = "construction_pct_std")
+ols_selected_vars <- unname(term_to_std[attr(terms(OLS_Final), "term.labels")])
+stopifnot(!anyNA(ols_selected_vars))
+
+tibble(Predictor = cand_std,
+       OLS_selected = cand_std %in% ols_selected_vars,
+       GWR_selected = cand_std %in% gwr_selected_vars) %>%
+  knitr::kable()
+```
+GWR forward selection added predictors one at a time, keeping the variable that most reduced AICc at each step, for 45 candidate models in total. Variables entered in the order: non-Hispanic White share, bachelor's attainment, log population density, median income, non-Hispanic Black share, and the Gini index, followed by the three occupational variables. AICc fell most sharply when the White share and bachelor's attainment were added, then declined more gradually, reaching its minimum with six predictors. Adding any occupational variable increased AICc, so they were excluded.
+
+
+```{r}
+fit_gwr <- function(vars) {
+  f  <- reformulate(vars, response = "rep_vote")
+  bw <- bw.gwr(f, data = sp_data, approach = "AICc", kernel = "bisquare", adaptive = TRUE)
+  m  <- gwr.basic(f, data = sp_data, bw = bw, kernel = "bisquare", adaptive = TRUE)
+  tibble(Predictors = length(vars), Bandwidth = bw,
+         AICc = m$GW.diagnostic$AICc, Adj_R2 = m$GW.diagnostic$gwR2.adj)
+}
+
+bind_rows(
+  "OLS-selected set" = fit_gwr(ols_selected_vars),
+  "GWR-selected set" = fit_gwr(gwr_selected_vars),
+  .id = "Variable set"
+) %>% knitr::kable(digits = 3)
+```
+
+
+#### 6.4 Final GWR Model
+
+```{r}
+final_vars <- gwr_selected_vars
+final_formula <- reformulate(final_vars, response = "rep_vote")
+final_formula
+
+bw_final <- bw.gwr(final_formula, data = sp_data, approach = "AICc",
+                   kernel = "bisquare", adaptive = TRUE)
+gwr_final <- gwr.basic(final_formula, data = sp_data, bw = bw_final,
+                       kernel = "bisquare", adaptive = TRUE)
+print(gwr_final)
+
+# Global OLS with the same predictors and counties, for a like-for-like comparison
+OLS_geo <- lm(final_formula, data = gwr_df)
+# The 7-predictor OLS model from OLS selection, refit in the same county order as the map
+OLS_Final_geo <- update(OLS_Final, data = gwr_df)
+
+gwr_sf <- st_as_sf(gwr_final$SDF)
+
+```
+
+
+#### 6.5 Final GWR Diagnostics 
+
+```{r}
+collin <- gwr.collin.diagno(final_formula, data = sp_data, bw = bw_final,
+                            kernel = "bisquare", adaptive = TRUE)
+local_CN <- as.data.frame(collin$SDF)$local_CN
+```
+
+
+```{r}
+# Local multicollinearity: local condition number > 30 is the warning threshold
+gwr_sf$local_CN <- local_CN 
+n_high_cn <- sum(gwr_sf$local_CN > 30)
+summary(gwr_sf$local_CN)
+
+ggplot(gwr_sf) +
+  geom_sf(aes(fill = local_CN), color = NA) +
+  scale_fill_viridis_c(name = "Local CN") +
+  labs(title = "Local condition number (final GWR)") +
+  theme_void()
+
+# Remaining spatial autocorrelation in the residuals
+moran_ols <- lm.morantest(OLS_geo, lw)
+moran_gwr <- moran.test(gwr_sf$residual, lw)
+moran_ols
+moran_gwr
+
+# Constant variance: residuals vs fitted, and residual map
+ggplot(gwr_sf, aes(x = yhat, y = residual)) +
+  geom_point(alpha = 0.3, color = "steelblue") +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_smooth(se = FALSE, color = "red") +
+  labs(title = "Final GWR: residuals vs fitted",
+       x = "Fitted Republican vote (%)", y = "Residual") +
+  theme_minimal()
+
+ggplot(gwr_sf) +
+  geom_sf(aes(fill = residual), color = NA) +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0,
+                       name = "Residual") +
+  labs(title = "Final GWR residuals") +
+  theme_void()
+
+# Normality of residuals
+qqnorm(gwr_sf$Stud_residual, main = "Normal Q-Q plot: GWR studentized residuals",
+       pch = 20, col = "steelblue")
+qqline(gwr_sf$Stud_residual, col = "red")
+shapiro.test(gwr_sf$residual)
+
+# Outliers: counties with |studentized residual| > 3
+gwr_sf %>%
+  st_drop_geometry() %>%
+  mutate(County = paste(gwr_df$NAMELSAD, gwr_df$state, sep = ", ")) %>%
+  filter(abs(Stud_residual) > 3) %>%
+  dplyr::select(County, y, yhat, residual, Stud_residual) %>%
+  arrange(desc(abs(Stud_residual))) %>%
+  knitr::kable(digits = 2)
+```
+Multicollinearity: 621 counties have a local condition number above 30, mostly in the northern Rockies, western South Dakota, west Appalachia, and the Mississippi Delta. In these areas, the racial composition variables barely change from county to county, so the model has trouble separating their effects. The race coefficients should be interpreted with caution there.
+
+Spatial autocorrelation: Residual Moran's I drops from 0.630 (OLS) to 0.065 (GWR). The GWR residuals show almost no regional clustering, so the local model captures the regional patterns that OLS missed.
+
+Constant variance: The residuals stay centred on zero across all fitted values, and their spread is fairly even. GWR no longer overpredicts Republican vote share at high fitted values, which was a problem for OLS.
+
+Normality: The Q–Q plot follows the line in the middle but has heavier tails at both ends. Shapiro–Wilk rejects normality (W = 0.977), but with over 3,000 counties even small departures are significant, so this is a minor concern.
+
+Outliers: 44 counties have studentized residuals beyond ±3.
+
+
+#### 6.6 Interpretation
+
+```{r}
+
+# Local coefficients in long format (one row per county x predictor)
+coef_long <- gwr_sf %>%
+  dplyr::select(all_of(final_vars)) %>%
+  pivot_longer(all_of(final_vars), names_to = "Predictor", values_to = "Coefficient")
+
+# Local significance, adjusted for multiple testing (Benjamini–Yekutieli)
+edf <- gwr_final$GW.diagnostic$edf
+sig_mat <- sapply(final_vars, function(v) {
+  t_vals <- gwr_sf[[paste0(v, "_TV")]]
+  p_vals <- 2 * pt(-abs(t_vals), df = edf)
+  p.adjust(p_vals, method = "BY") < 0.05
+})
+stopifnot(is.logical(sig_mat), ncol(sig_mat) == length(final_vars))
+coef_long$Significant <- as.vector(t(sig_mat))                 
+coef_long$CN <- rep(gwr_sf$local_CN, each = length(final_vars))
+
+# Show a coefficient only if significant; hide race coefficients where local CN > 30
+race_vars <- c("white_pct_std", "black_pct_std")
+coef_long <- coef_long %>%
+  mutate(Show = Significant & !(Predictor %in% race_vars & CN > 30))
+
+ggplot(coef_long) +
+  geom_sf(aes(fill = ifelse(Show, Coefficient, NA)), color = NA) +
+  scale_fill_gradient2(low = "blue", mid = "white", high = "red", midpoint = 0,
+                       na.value = "grey85", name = "Coefficient") +
+  facet_wrap(~ Predictor) +
+  labs(title = "Local GWR coefficients",
+       subtitle = "Grey = not significant after BY adjustment, or race coefficient where local CN > 30") +
+  theme_void()
+
+# Summary table
+coef_summary <- tibble(
+  Predictor       = final_vars,
+  OLS_estimate    = unname(coef(OLS_geo)[final_vars]),
+  Local_median    = sapply(final_vars, \(v) median(gwr_sf[[v]])),
+  Local_min       = sapply(final_vars, \(v) min(gwr_sf[[v]])),
+  Local_max       = sapply(final_vars, \(v) max(gwr_sf[[v]])),
+  Pct_significant = colMeans(sig_mat) * 100,
+  Pct_positive    = sapply(final_vars, \(v) mean(gwr_sf[[v]] > 0) * 100)
+)
+knitr::kable(coef_summary, digits = 2)
+
+# Local R-squared
+ggplot(gwr_sf) +
+  geom_sf(aes(fill = Local_R2), color = NA) +
+  scale_fill_viridis_c(name = "Local R²") +
+  labs(title = "Local R² (final GWR)") +
+  theme_void()
+```
+Education and race: Bachelor's attainment and the non-Hispanic White share have the most consistent associations with Republican vote share. More educated counties vote less Republican in 95% of counties, and Whiter counties vote more Republican in 97%. Each is significant in about half the country. The strength of these effects varies widely, however: the education effect is strongest in the West, Southwest, Florida, and the Northeast, and weaker or not significant in much of the Midwest and South.
+
+Population density: Denser counties vote less Republican in most places (87% negative), with significant effects concentrated in the Great Plains and the Pacific Northwest.
+
+Income and inequality: Median income and the Gini index are significant in only about 10–12% of counties. Income is mostly positive where significant, notably along the Texas border and in parts of the Southeast and New England. Inequality is mostly negative, mainly in the Far West. This explains why OLS dropped both variables: they matter in specific regions but average out to almost nothing nationally.
+
+Black population share: The Black share is significant in about 15% of counties. It is negative in parts of the Deep South, as expected. Very large positive estimates in West Texas and eastern New Mexico, where Black residents are few, are unstable and should not be interpreted.
+
+Local R²: The model explains over 90% of local variation in the southern Plains, the Deep South, and the Northeast, but only about 60–70% in Minnesota and the northern Rockies, where other regional factors appear to shape voting.
+
+## 7. Final Model Selection and Analysis Between OLS & GWR 
+
+```{r}
+# GWR with the 7 OLS-selected predictors
+ols7_formula <- reformulate(ols_selected_vars, response = "rep_vote")
+bw_ols7  <- bw.gwr(ols7_formula, data = sp_data, approach = "AICc",
+                   kernel = "bisquare", adaptive = TRUE)
+gwr_ols7 <- gwr.basic(ols7_formula, data = sp_data, bw = bw_ols7,
+                      kernel = "bisquare", adaptive = TRUE)
+```
+
+```{r}
+OLS_7 <- lm(ols7_formula, data = gwr_df)    
+OLS_6 <- OLS_geo                          
+
+# Helpers
+ols_row <- function(model, label) {
+  p <- length(coef(model))
+  mi <- lm.morantest(model, lw)
+  tibble(Model = label, Bandwidth = NA_real_, Parameters = p, RSS = deviance(model),
+         AICc = aicc_gw(deviance(model), n_geo, p),
+         Adj_R2 = summary(model)$adj.r.squared,
+         Moran_I = unname(mi$estimate[1]))
+}
+gwr_row <- function(model, bw, label) {
+  gd <- model$GW.diagnostic
+  mi <- moran.test(as.data.frame(model$SDF)$residual, lw)
+  tibble(Model = label, Bandwidth = bw, Parameters = gd$enp, RSS = gd$RSS.gw,
+         AICc = gd$AICc, Adj_R2 = gd$gwR2.adj,
+         Moran_I = unname(mi$estimate[1]))
+}
+
+comparison <- bind_rows(
+  ols_row(OLS_7, "OLS – 7 predictors (OLS-selected)"),
+  ols_row(OLS_6, "OLS – 6 predictors (GWR-selected)"),
+  gwr_row(gwr_ols7, bw_ols7, "GWR – 7 predictors (OLS-selected)"),
+  gwr_row(gwr_final, bw_final, "GWR – 6 predictors (GWR-selected)")
+) %>%
+  mutate(Delta_AICc = AICc - min(AICc))
+knitr::kable(comparison, digits = 3)
+
+# AICc
+ggplot(comparison, aes(x = Delta_AICc, y = reorder(Model, -Delta_AICc))) +
+  geom_point(size = 4, color = "steelblue") +
+  labs(title = "Model comparison", x = "AICc above the best model", y = NULL) +
+  theme_minimal()
+
+# Global OLS estimate vs the spread of local GWR estimates (final 6-predictor models)
+coef_long %>%
+  st_drop_geometry() %>%
+  ggplot(aes(x = Coefficient, y = Predictor)) +
+  geom_boxplot(outlier.alpha = 0.2, fill = "grey90") +
+  geom_point(data = tibble(Predictor = final_vars,
+                           Coefficient = unname(coef(OLS_6)[final_vars])),
+             color = "red", size = 3) +
+  geom_vline(xintercept = 0, linetype = "dashed") + 
+  coord_cartesian(xlim = c(-25, 25)) +
+  labs(title = "Local GWR coefficients (boxes) vs global OLS estimate (red)",
+       x = "Change in Republican vote share (pp) per 1 SD", y = NULL) +
+  theme_minimal()
+```
+Model fit: Both GWR models fit far better than both OLS models. Compared with OLS, GWR lowers AICc by about 4,000, raises adjusted R² from about 0.6 to 0.9, and reduces the residual sum of squares by about 85%. GWR uses many more effective parameters (about 780–810 vs. 7–8), but AICc accounts for this extra complexity and still strongly favours GWR.
+
+Spatial autocorrelation: Residual Moran's I falls from 0.59–0.63 under OLS to 0.065–0.075 under GWR. OLS leaves strong regional clustering in its errors, and GWR removes most of it.
+
+Predictor sets: The best set of predictors depends on the model type. Among the OLS models, the seven OLS-selected predictors, including the occupational variables, fit better (AICc 23,009 vs. 23,278). Among the GWR models, the six GWR-selected predictors, including income and inequality, fit better (AICc 18,958 vs. 19,277). This is consistent with the coefficient maps: income and inequality matter only in certain regions, so their effects average out in a single national model.
+
+Stable vs. varying relationships: Education and racial composition keep the same direction across nearly all counties, but their strength varies widely. For the White share, the OLS estimate (5.7) understates the typical local effect (median 7.7). Income and inequality are close to zero in OLS but significant in specific regions.
+
+Final model: We select the six-predictor GWR as the final model. It has the lowest AICc, the highest adjusted R² (0.916), and the least residual spatial autocorrelation (Moran's I = 0.065). The OLS models remain useful as a simple national summary.
+
+Limitations: Local multicollinearity makes the race coefficients unreliable in parts of the Mountain West, Appalachia, and the Delta, and the Black-share estimates are unstable where few Black residents live. The results depend on the bandwidth and kernel chosen. Local significance tests involve thousands of comparisons. Outliers point to omitted factors such as universities, tourism, Native American and Hispanic population shares, and religion. Finally, the data describe counties rather than individual voters, and they are cross-sectional, so the results should not be read as causal.
+
+
+
